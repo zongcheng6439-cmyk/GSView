@@ -1,0 +1,20 @@
+/* GSView 样式, 由 index.html 引用. */
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font: 13px/1.4 -apple-system, "PingFang SC", sans-serif; color: #ddd; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+#panel { position: fixed; top: 10px; left: 10px; width: 300px; max-height: calc(100% - 20px); overflow: auto;
+  background: rgba(20, 20, 24, 0.86); border: 1px solid #333; border-radius: 6px; padding: 10px; box-sizing: border-box; }
+#panel.hidden { display: none; }
+h1 { font-size: 15px; margin: 0 0 8px; }
+section { border-top: 1px solid #333; padding: 8px 0; }
+label { display: block; margin: 4px 0; }
+input[type=range] { width: 150px; vertical-align: middle; }
+input[type=number], input:not([type]) { width: 100%; box-sizing: border-box; background: #111; color: #ddd; border: 1px solid #444; }
+select { background: #111; color: #ddd; border: 1px solid #444; }
+#files { width: 100%; font-size: 11px; }
+.row { display: flex; gap: 8px; align-items: end; }
+.row label { flex: 1; }
+.modes label { display: inline-block; margin-right: 8px; }
+button { background: #2d5b9a; color: #fff; border: 0; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+button:disabled { background: #555; }
+#stats { white-space: pre; font-family: Menlo, monospace; font-size: 11px; }
+.help { color: #999; font-size: 12px; }

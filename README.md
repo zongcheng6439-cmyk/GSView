@@ -1,1 +1,42 @@
 # GSView
+
+浏览 3D Gaussian Splatting 模型（标准 3DGS PLY）的网页查看器。服务端用 Python 读取 PLY 并打包，浏览器端用 WebGL2 渲染。
+
+## 显示模式
+- **1 点云**：只画高斯中心点，使用深度测试。
+- **2 椭球**：每个高斯画成 2σ 实心椭圆，带球面明暗和深色描边，用来看高斯的形状和朝向。可以设置不透明度下限，过滤掉低不透明度的高斯。
+- **3 渲染**：标准 3DGS splatting，高斯按深度从近到远排序后做 alpha 混合。
+
+## 操作
+- `W/S` 前进/后退，`A/D` 左移/右移，`Q/E` 下降/上升，按住 `Shift` 加速
+- `J/L` 左转/右转，`I/K` 抬头/低头；也可以按住鼠标拖动转向
+- `1/2/3` 切换显示模式，`R` 重置视角，`H` 隐藏或显示控制面板
+- 在面板里可以调整：高斯尺度、点大小、移动速度、视场角、世界上方向（停车场数据用 +Z，COLMAP 坐标系用 -Y）
+
+## 运行
+在服务器1 宿主机上运行。需要 Python 3.9 或更高版本，以及 numpy；不需要 GPU：
+
+```bash
+/usr/local/bin/python3 /home/lizongcheng/3dGS/code/GSView/server.py \
+    --roots /home/lizongcheng/3dGS/output /home/lizongcheng/3dGS/data/parking --port 8890
+```
+
+在 Mac 上经服务器3 跳板转发端口，然后用浏览器打开 http://localhost:8890 ：
+
+```bash
+ssh -N -L 8890:localhost:8890 -J byd_parking_deploy@172.21.41.21:8022 -p 8022 lizongcheng@172.21.41.185
+```
+
+页面会列出 `--roots` 下所有的 `.ply` 文件。选中一个，设好"最多高斯"（默认 200 万）后点"加载"。
+
+## 说明和限制
+- 只用 SH0（DC）颜色，忽略高阶球谐。
+- 高斯数超过"最多高斯"时由服务端抽样：`importance` 按"不透明度 × 最大尺度"保留最显著的高斯，`random` 随机抽取。单次请求的上限是 800 万。
+- 服务端只读取 `--roots` 目录内的 `.ply` 文件，其他路径返回 403。
+- 浏览器需要支持 WebGL2。加载 200 万个高斯时，浏览器端大约占用 100 MB 显存。
+
+## 文件
+- `server.py`：HTTP 服务。提供 `/api/list` 和 `/api/splat` 接口，以及 `static/` 下的静态页面。
+- `static/index.html`、`static/style.css`：页面和样式。
+- `static/main.js`：WebGL2 渲染（三种显示模式）、相机和键盘控制。
+- `static/sort-worker.js`：在 Web Worker 里按深度做 16 位计数排序。

@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""GSView server: list 3DGS PLY files and stream them to the browser viewer.
+
+用途: 提供静态网页 (static/) 和两个接口:
+  GET /api/list                      -> 允许目录下所有 .ply 的列表 (路径, 大小)
+  GET /api/splat?path=..&max=..&sample=importance|random&min_opacity=..
+                                     -> 打包好的高斯数据 (二进制, 格式见 pack_splats)
+  只读; path 必须位于 --roots 指定的目录之内, 否则 403.
+输入: 标准 3DGS PLY (x,y,z, f_dc_0..2, opacity(logit), scale_0..2(log), rot_0..3(wxyz)); 只用 SH0 颜色.
+输出: HTTP 服务, 默认 0.0.0.0:8890.
+运行 (服务器1 宿主机, 需 Python>=3.8 + numpy; 不占 GPU):
+  /usr/local/bin/python3 /home/lizongcheng/3dGS/code/GSView/server.py \
+      --roots /home/lizongcheng/3dGS/output /home/lizongcheng/3dGS/data/parking --port 8890
+  Mac 上访问 (经服务器3 跳板转发端口), 然后浏览器打开 http://localhost:8890 :
+  ssh -N -L 8890:localhost:8890 -J byd_parking_deploy@172.21.41.21:8022 -p 8022 lizongcheng@172.21.41.185
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import struct
+import sys
+import time
+from functools import lru_cache
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+
+SH_C0 = 0.28209479177387814
+PLY_TYPES = {
+    "char": "i1", "uchar": "u1", "short": "i2", "ushort": "u2", "int": "i4", "uint": "u4",
+    "float": "f4", "double": "f8", "int8": "i1", "uint8": "u1", "int16": "i2", "uint16": "u2",
+    "int32": "i4", "uint32": "u4", "float32": "f4", "float64": "f8",
+}
+REQUIRED = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
+            "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+MAX_SPLATS = 8_000_000  # hard cap per request to protect browser and server memory
+
+
+def read_gaussian_ply(path: Path) -> np.ndarray:
+    """Memory-map the vertex element of a binary little-endian 3DGS PLY."""
+    with open(path, "rb") as f:
+        if f.readline().strip() != b"ply":
+            raise ValueError("not a PLY file")
+        fmt, elements, props = None, [], []
+        while True:
+            line = f.readline()
+            if not line:
+                raise ValueError("unterminated PLY header")
+            tok = line.decode("ascii", "replace").split()
+            if not tok or tok[0] in ("comment", "obj_info"):
+                continue
+            if tok[0] == "end_header":
+                break
+            if tok[0] == "format":
+                fmt = tok[1]
+            elif tok[0] == "element":
+                elements.append((tok[1], int(tok[2])))
+            elif tok[0] == "property" and elements and elements[-1][0] == "vertex":
+                if tok[1] == "list":
+                    raise ValueError("list properties in vertex element are not supported")
+                props.append((tok[2], "<" + PLY_TYPES[tok[1]]))
+        offset = f.tell()
+    if fmt != "binary_little_endian":
+        raise ValueError(f"only binary_little_endian PLY is supported, got {fmt}")
+    if not elements or elements[0][0] != "vertex":
+        raise ValueError("vertex must be the first PLY element")
+    missing = [n for n in REQUIRED if n not in dict(props)]
+    if missing:
+        raise ValueError(f"not a 3DGS PLY, missing properties: {missing}")
+    return np.memmap(path, dtype=np.dtype(props), mode="r", offset=offset, shape=(elements[0][1],))
+
+
+def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, seed: int = 0) -> bytes:
+    """Return b'GSV1' + u32 header_len + JSON header + float32 data.
+
+    Data layout per splat (little endian): position xyz (3 f32), covariance
+    c00 c01 c02 c11 c12 c22 (6 f32), rgba (4 u8, packed as one u32).
+    """
+    opacity = 1.0 / (1.0 + np.exp(-np.asarray(v["opacity"], np.float32)))
+    keep = np.flatnonzero(opacity >= min_opacity)
+    if len(keep) > max_count:
+        if sample == "random":
+            keep = np.sort(np.random.default_rng(seed).choice(keep, max_count, replace=False))
+        else:  # importance: opacity * largest axis, keeps visually dominant splats
+            scale_max = np.max(np.stack([np.asarray(v[f"scale_{i}"], np.float32)[keep] for i in range(3)]), 0)
+            score = opacity[keep] * np.exp(scale_max)
+            keep = np.sort(keep[np.argpartition(-score, max_count - 1)[:max_count]])
+    sub = v[keep]
+    pos = np.stack([sub["x"], sub["y"], sub["z"]], 1).astype(np.float32)
+    s = np.exp(np.stack([sub[f"scale_{i}"] for i in range(3)], 1).astype(np.float32))
+    q = np.stack([sub[f"rot_{i}"] for i in range(4)], 1).astype(np.float32)
+    q /= np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+    w, x, y, z = q.T
+    R = np.stack([
+        1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+        2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+        2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
+    ], 1).reshape(-1, 3, 3)
+    M = R * s[:, None, :]
+    cov = M @ M.transpose(0, 2, 1)
+    cov6 = cov[:, [0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2]].astype(np.float32)
+    rgb = np.clip(0.5 + SH_C0 * np.stack([sub["f_dc_0"], sub["f_dc_1"], sub["f_dc_2"]], 1), 0, 1)
+    rgba = np.concatenate([rgb, opacity[keep, None]], 1)
+    rgba = (rgba * 255 + 0.5).astype(np.uint8)
+    finite = np.isfinite(pos).all(1) & np.isfinite(cov6).all(1)
+    pos, cov6, rgba = pos[finite], cov6[finite], rgba[finite]
+    if len(pos) == 0:
+        raise ValueError("no splats left after filtering")
+    data = np.empty((len(pos), 10), np.float32)
+    data[:, :3], data[:, 3:9] = pos, cov6
+    data[:, 9] = rgba.view(np.uint32).reshape(-1).view(np.float32)
+    lo, hi = np.percentile(pos, 1, 0), np.percentile(pos, 99, 0)
+    header = json.dumps({
+        "count": int(len(pos)), "total": int(len(v)), "stride_floats": 10,
+        "bbox_min": lo.tolist(), "bbox_max": hi.tolist(),
+        "center": np.median(pos, 0).tolist(), "sample": sample, "min_opacity": min_opacity,
+    }).encode()
+    return b"GSV1" + struct.pack("<I", len(header)) + header + data.tobytes()
+
+
+class Handler(SimpleHTTPRequestHandler):
+    roots: list = []
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+    def _send(self, status, body: bytes, ctype: str):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, status, msg):
+        self._send(status, json.dumps({"error": msg}).encode(), "application/json")
+
+    def _allowed(self, raw: str) -> Path | None:
+        path = Path(raw).resolve()
+        if path.suffix.lower() != ".ply" or not path.is_file():
+            return None
+        return path if any(path.is_relative_to(r) for r in self.roots) else None
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == "/api/list":
+            files = []
+            for root in self.roots:
+                for dirpath, dirnames, names in os.walk(root):
+                    dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                    for n in names:
+                        if n.lower().endswith(".ply"):
+                            p = Path(dirpath) / n
+                            files.append({"path": str(p), "size": p.stat().st_size})
+            files.sort(key=lambda f: f["path"])
+            return self._send(HTTPStatus.OK, json.dumps({"roots": [str(r) for r in self.roots], "files": files}).encode(),
+                              "application/json")
+        if url.path == "/api/splat":
+            q = parse_qs(url.query)
+            path = self._allowed(q.get("path", [""])[0])
+            if path is None:
+                return self._error(HTTPStatus.FORBIDDEN, "path must be an existing .ply inside --roots")
+            try:
+                max_count = int(q.get("max", ["2000000"])[0])
+                min_opacity = float(q.get("min_opacity", ["0.0"])[0])
+                sample = q.get("sample", ["importance"])[0]
+                if not (1 <= max_count <= MAX_SPLATS) or not (0 <= min_opacity < 1) or sample not in ("importance", "random"):
+                    raise ValueError("max in [1, 8e6], min_opacity in [0, 1), sample in {importance, random}")
+                t0 = time.time()
+                body = cached_pack(str(path), path.stat().st_mtime, max_count, sample, min_opacity)
+                self.log_message("packed %s in %.1fs (%.0f MB)", path.name, time.time() - t0, len(body) / 1e6)
+            except ValueError as e:
+                return self._error(HTTPStatus.BAD_REQUEST, str(e))
+            return self._send(HTTPStatus.OK, body, "application/octet-stream")
+        if url.path.startswith("/api/"):
+            return self._error(HTTPStatus.NOT_FOUND, "unknown endpoint")
+        return super().do_GET()
+
+
+@lru_cache(maxsize=2)
+def cached_pack(path: str, mtime: float, max_count: int, sample: str, min_opacity: float) -> bytes:
+    del mtime  # part of the cache key only
+    return pack_splats(read_gaussian_ply(Path(path)), max_count, sample, min_opacity)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--roots", nargs="+", required=True, type=Path, help="directories whose .ply files may be served")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8890)
+    args = ap.parse_args()
+    roots = [r.resolve() for r in args.roots]
+    for r in roots:
+        if not r.is_dir():
+            raise SystemExit(f"root is not a directory: {r}")
+    Handler.roots = roots
+    static = Path(__file__).resolve().parent / "static"
+    handler = lambda *a, **k: Handler(*a, directory=str(static), **k)  # noqa: E731
+    print(f"GSView on http://{args.host}:{args.port}  roots={[str(r) for r in roots]}", flush=True)
+    ThreadingHTTPServer((args.host, args.port), handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
