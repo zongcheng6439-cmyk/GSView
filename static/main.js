@@ -237,20 +237,40 @@ function step(dt) {
 
 // ---- file list and loading ----
 let allFiles = [];
-function fmtSize(b) { return b > 1e9 ? (b / 1e9).toFixed(1) + "G" : (b / 1e6).toFixed(0) + "M"; }
+function fmtSize(b) { return b > 1e9 ? (b / 1e9).toFixed(1) + " GB" : (b / 1e6).toFixed(0) + " MB"; }
+function fmtCount(n) { return n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : (n / 1e3).toFixed(0) + "k"; }
 function renderList() {
   const q = $("filter").value.trim().toLowerCase();
   const sel = $("files"), keep = sel.value;
+  let files = allFiles.filter((f) => !q || f.path.toLowerCase().includes(q));
+  if ($("latestOnly").checked) { // keep the highest step of every run; un-stepped files stay
+    const best = new Map();
+    for (const f of files) if (f.step !== null && (!best.has(f.group) || f.step > best.get(f.group).step)) best.set(f.group, f);
+    files = files.filter((f) => f.step === null || best.get(f.group) === f);
+  }
   sel.innerHTML = "";
-  for (const f of allFiles) {
-    if (q && !f.path.toLowerCase().includes(q)) continue;
+  let group = null, og = null;
+  for (const f of files) {
+    if (f.group !== group) {
+      group = f.group;
+      og = document.createElement("optgroup");
+      og.label = group;
+      sel.appendChild(og);
+    }
     const o = document.createElement("option");
-    o.value = f.path; o.textContent = `${fmtSize(f.size).padStart(5)}  ${f.path}`;
-    sel.appendChild(o);
+    o.value = f.path;
+    o.title = f.path;
+    const what = f.step !== null ? `step ${f.step}` : f.name;
+    o.textContent = `${what} · ${fmtCount(f.count)} GS · SH${f.sh_degree} · ${fmtSize(f.size)}`;
+    og.appendChild(o);
   }
   if (keep) sel.value = keep;
+  $("picked").textContent = sel.value || `共 ${files.length} 个 3DGS 模型`;
 }
 $("filter").addEventListener("input", renderList);
+$("latestOnly").addEventListener("change", renderList);
+$("files").addEventListener("change", () => { $("picked").textContent = $("files").value; });
+$("files").addEventListener("dblclick", () => $("load").click());
 fetch("/api/list").then((r) => r.json()).then((d) => {
   allFiles = d.files; renderList();
   // Optional deep link: ?path=/abs/file.ply&mode=0|1|2&max=N loads immediately.

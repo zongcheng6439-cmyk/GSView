@@ -14,8 +14,10 @@
   <div id="panel">
     <h1>GSView</h1>
     <section>
-      <label>PLY 过滤 <input id="filter" placeholder="例如 lutu / ply/gsplat"></label>
-      <select id="files" size="8"></select>
+      <label>过滤 <input id="filter" placeholder="例如 lutu / cap300k / GSMetadata"></label>
+      <label class="inline"><input id="latestOnly" type="checkbox" checked> 每个训练只显示最后一步</label>
+      <select id="files" size="12"></select>
+      <div id="picked">未选择</div>
       <div class="row">
         <label>最多高斯 <input id="max" type="number" value="2000000" min="1000" max="8000000" step="100000"></label>
         <label>采样 <select id="sample"><option value="importance">importance</option><option value="random">random</option></select></label>

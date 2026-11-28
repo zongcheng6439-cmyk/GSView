@@ -2,7 +2,8 @@
 """GSView server: list 3DGS PLY files and stream them to the browser viewer.
 
 用途: 提供静态网页 (static/) 和两个接口:
-  GET /api/list                      -> 允许目录下所有 .ply 的列表 (路径, 大小)
+  GET /api/list                      -> 允许目录下的 3DGS PLY 列表 (只列含高斯属性的 PLY, 按训练 run 分组,
+                                        带 step / 高斯数 / SH 阶数; LiDAR 点云和 mesh 不列出)
   GET /api/splat?path=..&max=..&sample=importance|random&min_opacity=..
                                      -> 打包好的高斯数据 (二进制, 格式见 pack_splats)
   只读; path 必须位于 --roots 指定的目录之内, 否则 403.
@@ -18,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import struct
 import sys
 import time
@@ -41,8 +44,8 @@ REQUIRED = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
 MAX_SPLATS = 8_000_000  # hard cap per request to protect browser and server memory
 
 
-def read_gaussian_ply(path: Path) -> np.ndarray:
-    """Memory-map the vertex element of a binary little-endian 3DGS PLY."""
+def read_header(path: Path):
+    """Parse a PLY header; return (format, [(element, count)], vertex props, data offset)."""
     with open(path, "rb") as f:
         if f.readline().strip() != b"ply":
             raise ValueError("not a PLY file")
@@ -64,7 +67,12 @@ def read_gaussian_ply(path: Path) -> np.ndarray:
                 if tok[1] == "list":
                     raise ValueError("list properties in vertex element are not supported")
                 props.append((tok[2], "<" + PLY_TYPES[tok[1]]))
-        offset = f.tell()
+        return fmt, elements, props, f.tell()
+
+
+def read_gaussian_ply(path: Path) -> np.ndarray:
+    """Memory-map the vertex element of a binary little-endian 3DGS PLY."""
+    fmt, elements, props, offset = read_header(path)
     if fmt != "binary_little_endian":
         raise ValueError(f"only binary_little_endian PLY is supported, got {fmt}")
     if not elements or elements[0][0] != "vertex":
@@ -73,6 +81,42 @@ def read_gaussian_ply(path: Path) -> np.ndarray:
     if missing:
         raise ValueError(f"not a 3DGS PLY, missing properties: {missing}")
     return np.memmap(path, dtype=np.dtype(props), mode="r", offset=offset, shape=(elements[0][1],))
+
+
+@lru_cache(maxsize=4096)
+def gaussian_info(path: str, mtime: float):
+    """Header-only check used by /api/list; None for plain point clouds / meshes."""
+    del mtime  # cache key only
+    try:
+        fmt, elements, props, _ = read_header(Path(path))
+    except (OSError, ValueError, KeyError):
+        return None
+    names = {n for n, _ in props}
+    if fmt != "binary_little_endian" or not elements or elements[0][0] != "vertex" or not set(REQUIRED) <= names:
+        return None
+    rest = sum(1 for n in names if n.startswith("f_rest_"))
+    return {"count": elements[0][1], "sh_degree": int(round(math.sqrt(rest // 3 + 1))) - 1}
+
+
+def describe(path: Path, root: Path) -> dict:
+    """Group checkpoints by training run so the UI can show short, unambiguous names.
+
+    .../<run>/ply/gsplat_point_cloud_29999.ply      -> group <run>, step 29999
+    .../<run>/point_cloud/iteration_60000/*.ply     -> group <run>, step 60000
+    anything else                                   -> group = parent directory, step None
+    """
+    parent = path.parent
+    step = None
+    m = re.search(r"(\d+)$", path.stem)
+    if parent.name == "ply" and m:
+        run, step = parent.parent, int(m.group(1))
+    elif parent.name.startswith("iteration_") and parent.parent.name == "point_cloud":
+        run, step = parent.parent.parent, int(parent.name.split("_")[1])
+    else:
+        run = parent
+    rel = run.relative_to(root)
+    group = f"{root.name}/{rel}" if str(rel) != "." else root.name
+    return {"group": group, "name": path.name, "step": step}
 
 
 def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, seed: int = 0) -> bytes:
@@ -154,10 +198,16 @@ class Handler(SimpleHTTPRequestHandler):
                 for dirpath, dirnames, names in os.walk(root):
                     dirnames[:] = [d for d in dirnames if not d.startswith(".")]
                     for n in names:
-                        if n.lower().endswith(".ply"):
-                            p = Path(dirpath) / n
-                            files.append({"path": str(p), "size": p.stat().st_size})
-            files.sort(key=lambda f: f["path"])
+                        if not n.lower().endswith(".ply"):
+                            continue
+                        p = Path(dirpath) / n
+                        st = p.stat()
+                        info = gaussian_info(str(p), st.st_mtime)
+                        if info is None:  # LiDAR clouds, meshes, anchors: not Gaussians
+                            continue
+                        files.append({"path": str(p), "size": st.st_size, "mtime": st.st_mtime,
+                                      **info, **describe(p, root)})
+            files.sort(key=lambda f: (f["group"], f["step"] if f["step"] is not None else -1))
             return self._send(HTTPStatus.OK, json.dumps({"roots": [str(r) for r in self.roots], "files": files}).encode(),
                               "application/json")
         if url.path == "/api/splat":
