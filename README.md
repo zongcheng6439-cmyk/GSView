@@ -34,6 +34,18 @@ ssh -N -L 8890:localhost:8890 -J byd_parking_deploy@172.21.41.21:8022 -p 8022 li
 - 默认勾选"每个训练只显示最后一步"。取消勾选后，可以看到中间保存的 checkpoint。
 - 选中一项后点"加载"或者双击它，就会按"最多高斯"（默认 200 万）加载。
 
+### 读取 Mac / 本机上的 PLY
+面板里的"本地文件"可以选本机（打开网页的那台电脑，比如 Mac）上的 3DGS PLY，也可以直接把 `.ply` 拖进窗口。文件在浏览器里分块解析，不上传到服务器，过滤和抽样规则与服务端相同（"最多高斯"、"采样"、"最小不透明度"同样生效）。
+
+- 经端口转发打开服务器1 上的 GSView 时，可以直接用这个功能看 Mac 上的文件。
+- 只在 Mac 上看、不连服务器时，在 Mac 上起一个静态服务即可（不需要 numpy），然后打开 http://localhost:8891 ：
+
+  ```bash
+  python3 -m http.server 8891 --directory /Users/zongcheng/project/3dGS/GSView/static
+  ```
+
+  这种方式下没有服务器列表，页面会提示 `/api/list` 不可用，用"本地文件"加载即可。页面不能双击 `index.html` 直接打开，ES module 和 Web Worker 需要 `http://`。
+
 ## 说明和限制
 - 只用 SH0（DC）颜色，忽略高阶球谐。
 - 高斯数超过"最多高斯"时由服务端抽样：`importance` 按"不透明度 × 最大尺度"保留最显著的高斯，`random` 随机抽取。单次请求的上限是 800 万。
@@ -43,5 +55,5 @@ ssh -N -L 8890:localhost:8890 -J byd_parking_deploy@172.21.41.21:8022 -p 8022 li
 ## 文件
 - `server.py`：HTTP 服务。提供 `/api/list` 和 `/api/splat` 接口，以及 `static/` 下的静态页面。
 - `static/index.html`、`static/style.css`：页面和样式。
-- `static/main.js`：WebGL2 渲染（三种显示模式）、相机和键盘控制。
+- `static/main.js`：WebGL2 渲染（三种显示模式）、相机和键盘控制，以及本机 PLY 的浏览器端解析。
 - `static/sort-worker.js`：在 Web Worker 里按深度做 16 位计数排序。

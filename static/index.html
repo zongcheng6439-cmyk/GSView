@@ -1,6 +1,7 @@
 <!doctype html>
 <!--
-  GSView 前端页面. 由 server.py 作为静态文件提供, 不能直接双击打开 (需要 /api 接口).
+  GSView 前端页面. 由 server.py (或任意静态 HTTP 服务) 提供, 不能直接双击打开 (ES module 和 Worker 需要 http://).
+  服务器上的 PLY 走 /api 接口; 本机的 PLY 用"本地文件"或拖进窗口, 在浏览器里解析.
   入口脚本: main.js (WebGL2 渲染), sort-worker.js (按深度排序高斯).
 -->
 <html lang="zh-CN">
@@ -26,6 +27,8 @@
         <label>最小不透明度 <input id="minOpacity" type="number" value="0.02" min="0" max="0.99" step="0.01"></label>
         <button id="load">加载</button>
       </div>
+      <label>本地文件 <input id="localFile" type="file" accept=".ply"></label>
+      <div class="help">选本机的 3DGS PLY, 或直接把 .ply 拖进窗口; 同样按上面的最多高斯/采样/最小不透明度过滤</div>
     </section>
     <section>
       <div class="modes">

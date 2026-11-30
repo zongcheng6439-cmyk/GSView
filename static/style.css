@@ -16,6 +16,7 @@ select { background: #111; color: #ddd; border: 1px solid #444; }
 #picked { font-size: 11px; color: #aaa; word-break: break-all; margin-top: 4px; }
 label.inline { display: inline-block; }
 input[type=checkbox] { vertical-align: middle; }
+input[type=file] { width: 100%; font-size: 11px; color: #aaa; }
 .row { display: flex; gap: 8px; align-items: end; }
 .row label { flex: 1; }
 .modes label { display: inline-block; margin-right: 8px; }

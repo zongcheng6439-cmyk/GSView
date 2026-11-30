@@ -1,5 +1,6 @@
 /*
- * GSView 主程序 (ES module), 由 index.html 加载; 数据来自 server.py 的 /api/list 与 /api/splat.
+ * GSView 主程序 (ES module), 由 index.html 加载; 数据来自 server.py 的 /api/list 与 /api/splat,
+ * 或者用户在浏览器里选中/拖入的本机 PLY (readLocalPly, 在浏览器内解析, 不经过服务器).
  * 三种显示: 0 点云 (高斯中心, 深度测试) / 1 椭球 (2σ 实心椭圆+明暗, 按深度混合) / 2 渲染 (标准 3DGS splatting).
  * 相机为 OpenCV 约定 (x 右, y 下, z 前); 键盘 WASD+QE 平移, IJKL 旋转; 排序在 sort-worker.js.
  */
@@ -123,9 +124,13 @@ function upload(buffer) {
   const hlen = new DataView(buffer).getUint32(4, true);
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, hlen)));
   const off = 8 + hlen;
+  uploadSplats(new Float32Array(buffer.slice(off, off + meta.count * meta.stride_floats * 4)), meta);
+}
+
+// f: meta.count rows of meta.stride_floats floats, layout as in server.py pack_splats.
+function uploadSplats(f, meta) {
   const n = meta.count, stride = meta.stride_floats;
-  const f = new Float32Array(buffer.slice(off, off + n * stride * 4));
-  const u = new Uint32Array(f.buffer);
+  const u = new Uint32Array(f.buffer, f.byteOffset, f.length);
   const rows = Math.ceil((n * 3) / TEX_W);
   if (rows > gl.getParameter(gl.MAX_TEXTURE_SIZE)) throw new Error(`too many splats for this GPU (${n})`);
   const texData = new Uint32Array(rows * TEX_W * 4);
@@ -146,6 +151,7 @@ function upload(buffer) {
   gl.bindBuffer(gl.ARRAY_BUFFER, indexBuf);
   gl.bufferData(gl.ARRAY_BUFFER, identity, gl.DYNAMIC_DRAW);
   worker.postMessage({ positions: positions.slice() });
+  sortId++; // drop a sort result of the previous scene that may still be in flight
   Object.assign(scene, { count: n, visible: 0, positions, meta });
   resetView();
 }
@@ -271,7 +277,10 @@ $("filter").addEventListener("input", renderList);
 $("latestOnly").addEventListener("change", renderList);
 $("files").addEventListener("change", () => { $("picked").textContent = $("files").value; });
 $("files").addEventListener("dblclick", () => $("load").click());
-fetch("/api/list").then((r) => r.json()).then((d) => {
+fetch("/api/list").then((r) => {
+  if (!r.ok) throw new Error(`/api/list 返回 ${r.status} (不是 server.py 提供的页面?), 可以用"本地文件"加载`);
+  return r.json();
+}).then((d) => {
   allFiles = d.files; renderList();
   // Optional deep link: ?path=/abs/file.ply&mode=0|1|2&max=N loads immediately.
   const url = new URLSearchParams(location.search);
@@ -302,6 +311,143 @@ $("load").onclick = async () => {
     $("load").disabled = false;
   }
 };
+
+// ---- local PLY: read a 3DGS PLY from this computer in the browser, same filtering/packing as server.py ----
+const PLY_TYPES = {
+  char: "Int8", uchar: "Uint8", short: "Int16", ushort: "Uint16", int: "Int32", uint: "Uint32",
+  float: "Float32", double: "Float64", int8: "Int8", uint8: "Uint8", int16: "Int16", uint16: "Uint16",
+  int32: "Int32", uint32: "Uint32", float32: "Float32", float64: "Float64",
+};
+const PLY_SIZES = { Int8: 1, Uint8: 1, Int16: 2, Uint16: 2, Int32: 4, Uint32: 4, Float32: 4, Float64: 8 };
+const REQUIRED = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
+  "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"];
+const SH_C0 = 0.28209479177387814, MAX_SPLATS = 8_000_000;
+
+async function readPlyHeader(file) {
+  const text = new TextDecoder("latin1").decode(await file.slice(0, 1 << 16).arrayBuffer()); // 1 char per byte
+  const end = text.indexOf("end_header");
+  if (!text.startsWith("ply") || end < 0) throw new Error("不是 PLY 文件 (或文件头超过 64 KB)");
+  let fmt = null, stride = 0;
+  const elements = [], props = {};
+  for (const line of text.slice(0, end).split(/\r?\n/)) {
+    const tok = line.trim().split(/\s+/);
+    if (tok[0] === "format") fmt = tok[1];
+    else if (tok[0] === "element") elements.push([tok[1], +tok[2]]);
+    else if (tok[0] === "property" && elements.length && elements.at(-1)[0] === "vertex") {
+      if (tok[1] === "list") throw new Error("vertex 里的 list 属性不支持");
+      const type = PLY_TYPES[tok[1]];
+      if (!type) throw new Error("未知 PLY 属性类型 " + tok[1]);
+      props[tok[2]] = { type, off: stride };
+      stride += PLY_SIZES[type];
+    }
+  }
+  if (fmt !== "binary_little_endian") throw new Error("只支持 binary_little_endian PLY, 这个是 " + fmt);
+  if (!elements.length || elements[0][0] !== "vertex") throw new Error("PLY 的第一个 element 必须是 vertex");
+  const missing = REQUIRED.filter((n) => !(n in props));
+  if (missing.length) throw new Error("不是 3DGS PLY, 缺少属性: " + missing.join(", "));
+  return { count: elements[0][1], props, stride, offset: text.indexOf("\n", end) + 1 };
+}
+
+// Calls fn(dataView, rowByteOffset, rowIndex) for every vertex, reading the file in ~64 MB slices.
+async function scanRows(file, h, fn) {
+  const rowsPerChunk = Math.max(1, Math.floor((64 << 20) / h.stride));
+  for (let i0 = 0; i0 < h.count; i0 += rowsPerChunk) {
+    const n = Math.min(rowsPerChunk, h.count - i0), start = h.offset + i0 * h.stride;
+    const dv = new DataView(await file.slice(start, start + n * h.stride).arrayBuffer());
+    if (dv.byteLength < n * h.stride) throw new Error("PLY 文件不完整");
+    for (let r = 0; r < n; r++) fn(dv, r * h.stride, i0 + r);
+  }
+}
+
+async function readLocalPly(file, maxCount, sample, minOpacity) {
+  const h = await readPlyHeader(file);
+  const g = {};
+  for (const name of REQUIRED) {
+    const { type, off } = h.props[name], getter = DataView.prototype["get" + type];
+    g[name] = (dv, b) => getter.call(dv, b + off, true);
+  }
+  // pass 1: opacity (and importance score) of every splat, then pick which ones to keep
+  const opacity = new Float32Array(h.count), score = sample === "importance" ? new Float32Array(h.count) : null;
+  await scanRows(file, h, (dv, b, i) => {
+    const o = 1 / (1 + Math.exp(-g.opacity(dv, b)));
+    opacity[i] = o;
+    if (score) score[i] = o * Math.exp(Math.max(g.scale_0(dv, b), g.scale_1(dv, b), g.scale_2(dv, b)));
+  });
+  let keep = new Uint32Array(h.count), k = 0;
+  for (let i = 0; i < h.count; i++) if (opacity[i] >= minOpacity) keep[k++] = i;
+  keep = keep.subarray(0, k);
+  if (k > maxCount) {
+    if (sample === "random") { // partial Fisher-Yates
+      for (let i = 0; i < maxCount; i++) {
+        const j = i + Math.floor(Math.random() * (k - i));
+        const t = keep[i]; keep[i] = keep[j]; keep[j] = t;
+      }
+      keep = keep.subarray(0, maxCount).sort();
+    } else { // importance: opacity * largest axis, keeps visually dominant splats
+      const thr = Float32Array.from(keep, (i) => score[i]).sort()[k - maxCount];
+      let above = 0;
+      for (const i of keep) if (score[i] > thr) above++;
+      let ties = maxCount - above, m = 0;
+      for (const i of keep) if (score[i] > thr || (score[i] === thr && ties-- > 0)) keep[m++] = i;
+      keep = keep.subarray(0, m);
+    }
+  }
+  const selected = new Uint8Array(h.count);
+  for (const i of keep) selected[i] = 1;
+  // pass 2: position, covariance R S S^T R^T and packed rgba of the kept splats
+  const out = new Float32Array(keep.length * 10), u = new Uint32Array(out.buffer);
+  let n = 0;
+  await scanRows(file, h, (dv, b, i) => {
+    if (!selected[i]) return;
+    const s0 = Math.exp(g.scale_0(dv, b)), s1 = Math.exp(g.scale_1(dv, b)), s2 = Math.exp(g.scale_2(dv, b));
+    let w = g.rot_0(dv, b), x = g.rot_1(dv, b), y = g.rot_2(dv, b), z = g.rot_3(dv, b);
+    const ql = Math.max(Math.hypot(w, x, y, z), 1e-12);
+    w /= ql; x /= ql; y /= ql; z /= ql;
+    const M = [ // R * diag(s)
+      (1 - 2 * (y * y + z * z)) * s0, 2 * (x * y - w * z) * s1, 2 * (x * z + w * y) * s2,
+      2 * (x * y + w * z) * s0, (1 - 2 * (x * x + z * z)) * s1, 2 * (y * z - w * x) * s2,
+      2 * (x * z - w * y) * s0, 2 * (y * z + w * x) * s1, (1 - 2 * (x * x + y * y)) * s2,
+    ];
+    const c = (r, q) => M[3 * r] * M[3 * q] + M[3 * r + 1] * M[3 * q + 1] + M[3 * r + 2] * M[3 * q + 2];
+    const row = [g.x(dv, b), g.y(dv, b), g.z(dv, b), c(0, 0), c(0, 1), c(0, 2), c(1, 1), c(1, 2), c(2, 2)];
+    if (!row.every(Number.isFinite)) return;
+    out.set(row, n * 10);
+    const ch = (v) => Math.round(Math.min(1, Math.max(0, v)) * 255);
+    u[n * 10 + 9] = (ch(0.5 + SH_C0 * g.f_dc_0(dv, b)) | (ch(0.5 + SH_C0 * g.f_dc_1(dv, b)) << 8) |
+      (ch(0.5 + SH_C0 * g.f_dc_2(dv, b)) << 16) | (ch(opacity[i]) << 24)) >>> 0;
+    n++;
+  });
+  if (!n) throw new Error("过滤后没有剩下高斯");
+  // view center = per-axis median of (at most ~200k) kept positions, like server.py
+  const step = Math.max(1, Math.floor(n / 200000)), center = [];
+  for (let a = 0; a < 3; a++) {
+    const v = new Float32Array(Math.ceil(n / step));
+    for (let i = 0, j = 0; i < n; i += step) v[j++] = out[i * 10 + a];
+    center.push(v.sort()[v.length >> 1]);
+  }
+  return { data: out.subarray(0, n * 10), meta: { count: n, total: h.count, stride_floats: 10, center } };
+}
+
+async function loadLocal(file) {
+  if (!file) return;
+  $("load").disabled = true;
+  $("stats").textContent = `读取本地文件 ${file.name} ...`;
+  try {
+    const max = Math.min(MAX_SPLATS, Math.max(1, +$("max").value || 2000000));
+    const minOpacity = Math.min(0.99, Math.max(0, +$("minOpacity").value || 0));
+    const { data, meta } = await readLocalPly(file, max, $("sample").value, minOpacity);
+    $("stats").textContent = "上传到 GPU...";
+    uploadSplats(data, meta);
+    $("picked").textContent = "本地文件: " + file.name;
+  } catch (e) {
+    $("stats").textContent = "加载失败: " + e.message;
+  } finally {
+    $("load").disabled = false;
+  }
+}
+$("localFile").addEventListener("change", (e) => { loadLocal(e.target.files[0]); e.target.value = ""; e.target.blur(); });
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => { e.preventDefault(); loadLocal(e.dataTransfer.files[0]); });
 
 // ---- render loop ----
 let last = performance.now(), fps = 0;
