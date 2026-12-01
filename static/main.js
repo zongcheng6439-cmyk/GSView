@@ -132,7 +132,9 @@ function uploadSplats(f, meta) {
   const n = meta.count, stride = meta.stride_floats;
   const u = new Uint32Array(f.buffer, f.byteOffset, f.length);
   const rows = Math.ceil((n * 3) / TEX_W);
-  if (rows > gl.getParameter(gl.MAX_TEXTURE_SIZE)) throw new Error(`too many splats for this GPU (${n})`);
+  const capacity = Math.floor((gl.getParameter(gl.MAX_TEXTURE_SIZE) * TEX_W) / 3);
+  if (rows > gl.getParameter(gl.MAX_TEXTURE_SIZE))
+    throw new Error(`高斯数 ${n.toLocaleString()} 超过本机 GPU 纹理上限 ${capacity.toLocaleString()}, 请把"最多高斯"设为不超过该值`);
   const texData = new Uint32Array(rows * TEX_W * 4);
   const positions = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) {
@@ -142,6 +144,7 @@ function uploadSplats(f, meta) {
     texData[t + 8] = u[s + 7]; texData[t + 9] = u[s + 8];
     positions[3 * i] = f[s]; positions[3 * i + 1] = f[s + 1]; positions[3 * i + 2] = f[s + 2];
   }
+  while (gl.getError() !== gl.NO_ERROR); // clear stale errors so the check below is about this upload
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, TEX_W, rows, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, texData);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -150,6 +153,15 @@ function uploadSplats(f, meta) {
   for (let i = 0; i < n; i++) identity[i] = i;
   gl.bindBuffer(gl.ARRAY_BUFFER, indexBuf);
   gl.bufferData(gl.ARRAY_BUFFER, identity, gl.DYNAMIC_DRAW);
+  const err = gl.getError();
+  if (err !== gl.NO_ERROR) {
+    // Drop the half-uploaded scene so the previous model is not drawn with a broken texture.
+    Object.assign(scene, { count: 0, visible: 0, positions: null, meta: null });
+    const mb = ((rows * TEX_W * 16 + n * 4) / 1e6).toFixed(0);
+    throw new Error(err === gl.OUT_OF_MEMORY
+      ? `显存不足: ${n.toLocaleString()} 个高斯需要约 ${mb} MB 显存, 请减小"最多高斯"`
+      : `WebGL 上传失败 (错误码 ${err}), 高斯数 ${n.toLocaleString()}`);
+  }
   worker.postMessage({ positions: positions.slice() });
   sortId++; // drop a sort result of the previous scene that may still be in flight
   Object.assign(scene, { count: n, visible: 0, positions, meta });
@@ -282,10 +294,11 @@ fetch("/api/list").then((r) => {
   return r.json();
 }).then((d) => {
   allFiles = d.files; renderList();
-  // Optional deep link: ?path=/abs/file.ply&mode=0|1|2&max=N loads immediately.
+  // Optional deep link: ?path=/abs/file.ply&mode=0|1|2&max=N&min_opacity=a loads immediately (max empty/0 = all).
   const url = new URLSearchParams(location.search);
   if (url.get("mode")) document.querySelector(`input[name=mode][value="${url.get("mode")}"]`).checked = true;
   if (url.get("max")) $("max").value = url.get("max");
+  if (url.get("min_opacity")) $("minOpacity").value = url.get("min_opacity");
   if (url.get("path")) {
     const o = document.createElement("option");
     o.value = url.get("path"); o.textContent = url.get("path");
@@ -306,7 +319,7 @@ $("load").onclick = async () => {
     $("stats").textContent = "上传到 GPU...";
     upload(await r.arrayBuffer());
   } catch (e) {
-    $("stats").textContent = "加载失败: " + e.message;
+    $("stats").textContent = "加载失败: " + (e instanceof RangeError ? `浏览器内存不足 (${e.message}), 请减小"最多高斯"` : e.message);
   } finally {
     $("load").disabled = false;
   }
@@ -321,7 +334,7 @@ const PLY_TYPES = {
 const PLY_SIZES = { Int8: 1, Uint8: 1, Int16: 2, Uint16: 2, Int32: 4, Uint32: 4, Float32: 4, Float64: 8 };
 const REQUIRED = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
   "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"];
-const SH_C0 = 0.28209479177387814, MAX_SPLATS = 8_000_000;
+const SH_C0 = 0.28209479177387814;
 
 async function readPlyHeader(file) {
   const text = new TextDecoder("latin1").decode(await file.slice(0, 1 << 16).arrayBuffer()); // 1 char per byte
@@ -376,7 +389,7 @@ async function readLocalPly(file, maxCount, sample, minOpacity) {
   let keep = new Uint32Array(h.count), k = 0;
   for (let i = 0; i < h.count; i++) if (opacity[i] >= minOpacity) keep[k++] = i;
   keep = keep.subarray(0, k);
-  if (k > maxCount) {
+  if (maxCount > 0 && k > maxCount) { // maxCount 0 = keep all
     if (sample === "random") { // partial Fisher-Yates
       for (let i = 0; i < maxCount; i++) {
         const j = i + Math.floor(Math.random() * (k - i));
@@ -433,14 +446,14 @@ async function loadLocal(file) {
   $("load").disabled = true;
   $("stats").textContent = `读取本地文件 ${file.name} ...`;
   try {
-    const max = Math.min(MAX_SPLATS, Math.max(1, +$("max").value || 2000000));
+    const max = Math.max(0, +$("max").value || 0); // 0 = no limit
     const minOpacity = Math.min(0.99, Math.max(0, +$("minOpacity").value || 0));
     const { data, meta } = await readLocalPly(file, max, $("sample").value, minOpacity);
     $("stats").textContent = "上传到 GPU...";
     uploadSplats(data, meta);
     $("picked").textContent = "本地文件: " + file.name;
   } catch (e) {
-    $("stats").textContent = "加载失败: " + e.message;
+    $("stats").textContent = "加载失败: " + (e instanceof RangeError ? `浏览器内存不足 (${e.message}), 请减小"最多高斯"` : e.message);
   } finally {
     $("load").disabled = false;
   }

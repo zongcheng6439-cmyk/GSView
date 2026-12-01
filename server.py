@@ -5,7 +5,8 @@
   GET /api/list                      -> 允许目录下的 3DGS PLY 列表 (只列含高斯属性的 PLY, 按训练 run 分组,
                                         带 step / 高斯数 / SH 阶数; LiDAR 点云和 mesh 不列出)
   GET /api/splat?path=..&max=..&sample=importance|random&min_opacity=..
-                                     -> 打包好的高斯数据 (二进制, 格式见 pack_splats)
+                                     -> 打包好的高斯数据 (二进制, 格式见 pack_splats);
+                                        max=0 或不传表示不限制数量, 全部返回 (能否放进显存由前端检查)
   只读; path 必须位于 --roots 指定的目录之内, 否则 403.
 输入: 标准 3DGS PLY (x,y,z, f_dc_0..2, opacity(logit), scale_0..2(log), rot_0..3(wxyz)); 只用 SH0 颜色.
 输出: HTTP 服务, 默认 0.0.0.0:8890.
@@ -41,7 +42,6 @@ PLY_TYPES = {
 }
 REQUIRED = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
             "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
-MAX_SPLATS = 8_000_000  # hard cap per request to protect browser and server memory
 
 
 def read_header(path: Path):
@@ -122,12 +122,13 @@ def describe(path: Path, root: Path) -> dict:
 def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, seed: int = 0) -> bytes:
     """Return b'GSV1' + u32 header_len + JSON header + float32 data.
 
+    max_count <= 0 keeps every splat that passes min_opacity.
     Data layout per splat (little endian): position xyz (3 f32), covariance
     c00 c01 c02 c11 c12 c22 (6 f32), rgba (4 u8, packed as one u32).
     """
     opacity = 1.0 / (1.0 + np.exp(-np.asarray(v["opacity"], np.float32)))
     keep = np.flatnonzero(opacity >= min_opacity)
-    if len(keep) > max_count:
+    if 0 < max_count < len(keep):
         if sample == "random":
             keep = np.sort(np.random.default_rng(seed).choice(keep, max_count, replace=False))
         else:  # importance: opacity * largest axis, keeps visually dominant splats
@@ -216,11 +217,11 @@ class Handler(SimpleHTTPRequestHandler):
             if path is None:
                 return self._error(HTTPStatus.FORBIDDEN, "path must be an existing .ply inside --roots")
             try:
-                max_count = int(q.get("max", ["2000000"])[0])
+                max_count = int(q.get("max", ["0"])[0] or 0)
                 min_opacity = float(q.get("min_opacity", ["0.0"])[0])
                 sample = q.get("sample", ["importance"])[0]
-                if not (1 <= max_count <= MAX_SPLATS) or not (0 <= min_opacity < 1) or sample not in ("importance", "random"):
-                    raise ValueError("max in [1, 8e6], min_opacity in [0, 1), sample in {importance, random}")
+                if max_count < 0 or not (0 <= min_opacity < 1) or sample not in ("importance", "random"):
+                    raise ValueError("max >= 0 (0 = all), min_opacity in [0, 1), sample in {importance, random}")
                 t0 = time.time()
                 body = cached_pack(str(path), path.stat().st_mtime, max_count, sample, min_opacity)
                 self.log_message("packed %s in %.1fs (%.0f MB)", path.name, time.time() - t0, len(body) / 1e6)
