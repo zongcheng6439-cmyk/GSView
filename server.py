@@ -8,7 +8,8 @@
                                      -> 打包好的高斯数据 (二进制, 格式见 pack_splats);
                                         max=0 或不传表示不限制数量, 全部返回 (能否放进显存由前端检查)
   只读; path 必须位于 --roots 指定的目录之内, 否则 403.
-输入: 标准 3DGS PLY (x,y,z, f_dc_0..2, opacity(logit), scale_0..2(log), rot_0..3(wxyz)); 只用 SH0 颜色.
+输入: 标准 3DGS PLY (x,y,z, f_dc_0..2, f_rest_*, opacity(logit), scale_0..2(log), rot_0..3(wxyz));
+      颜色用 SH0 + SH1 (SH1 在浏览器 shader 里按视角求值, 与 gsplat 一致), 更高阶忽略.
 输出: HTTP 服务, 默认 0.0.0.0:8890.
 运行 (服务器1 宿主机, 需 Python>=3.8 + numpy; 不占 GPU):
   /usr/local/bin/python3 /home/lizongcheng/3dGS/code/GSView/server.py \
@@ -124,7 +125,9 @@ def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, 
 
     max_count <= 0 keeps every splat that passes min_opacity.
     Data layout per splat (little endian): position xyz (3 f32), covariance
-    c00 c01 c02 c11 c12 c22 (6 f32), rgba (4 u8, packed as one u32).
+    c00 c01 c02 c11 c12 c22 (6 f32), rgba (4 u8, packed as one u32), then for
+    PLYs with SH degree >= 1 the SH1 coefficients ordered [k1 rgb, k2 rgb, k3 rgb]
+    (9 f32; PLY f_rest is channel-major, f_rest_{c*K+k}). stride_floats is 10 or 19.
     """
     opacity = 1.0 / (1.0 + np.exp(-np.asarray(v["opacity"], np.float32)))
     keep = np.flatnonzero(opacity >= min_opacity)
@@ -152,16 +155,24 @@ def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, 
     rgb = np.clip(0.5 + SH_C0 * np.stack([sub["f_dc_0"], sub["f_dc_1"], sub["f_dc_2"]], 1), 0, 1)
     rgba = np.concatenate([rgb, opacity[keep, None]], 1)
     rgba = (rgba * 255 + 0.5).astype(np.uint8)
+    n_rest = sum(1 for n in v.dtype.names if n.startswith("f_rest_"))
+    if n_rest % 3:
+        raise ValueError(f"f_rest count must be a multiple of 3, got {n_rest}")
+    K = n_rest // 3
     finite = np.isfinite(pos).all(1) & np.isfinite(cov6).all(1)
-    pos, cov6, rgba = pos[finite], cov6[finite], rgba[finite]
+    pos, cov6, rgba, sub = pos[finite], cov6[finite], rgba[finite], sub[finite]
     if len(pos) == 0:
         raise ValueError("no splats left after filtering")
-    data = np.empty((len(pos), 10), np.float32)
+    stride = 19 if K >= 3 else 10
+    data = np.empty((len(pos), stride), np.float32)
     data[:, :3], data[:, 3:9] = pos, cov6
     data[:, 9] = rgba.view(np.uint32).reshape(-1).view(np.float32)
+    if stride == 19:
+        data[:, 10:] = np.stack(
+            [np.asarray(sub[f"f_rest_{c * K + k}"], np.float32) for k in range(3) for c in range(3)], 1)
     lo, hi = np.percentile(pos, 1, 0), np.percentile(pos, 99, 0)
     header = json.dumps({
-        "count": int(len(pos)), "total": int(len(v)), "stride_floats": 10,
+        "count": int(len(pos)), "total": int(len(v)), "stride_floats": stride,
         "bbox_min": lo.tolist(), "bbox_max": hi.tolist(),
         "center": np.median(pos, 0).tolist(), "sample": sample, "min_opacity": min_opacity,
     }).encode()

@@ -4,7 +4,7 @@
  * 三种显示: 0 点云 (高斯中心, 深度测试) / 1 椭球 (2σ 实心椭圆+明暗, 按深度混合) / 2 渲染 (标准 3DGS splatting).
  * 相机为 OpenCV 约定 (x 右, y 下, z 前); 键盘 WASD+QE 平移, IJKL 旋转; 排序在 sort-worker.js.
  */
-const TEX_W = 4096; // texels per row; each splat uses 3 RGBA32UI texels
+const TEX_W = 4096; // texels per row; each splat uses 3 RGBA32UI texels, 6 with SH1
 const $ = (id) => document.getElementById(id);
 const canvas = $("gl");
 const gl = canvas.getContext("webgl2", { antialias: false, premultipliedAlpha: true });
@@ -14,17 +14,28 @@ const VS = `#version 300 es
 precision highp float; precision highp int; precision highp usampler2D;
 uniform usampler2D u_tex; uniform mat4 u_view, u_proj;
 uniform vec2 u_focal, u_viewport; uniform float u_scale, u_pointSize, u_minAlpha; uniform int u_mode;
+uniform uint u_tps; uniform vec3 u_campos;
 in vec2 a_pos; in uint a_index;
 out vec4 v_color; out vec2 v_pos;
 ivec2 texel(uint i) { return ivec2(int(i % ${TEX_W}u), int(i / ${TEX_W}u)); }
 void main() {
-  uint b = a_index * 3u;
+  uint b = a_index * u_tps;
   uvec4 t0 = texelFetch(u_tex, texel(b), 0);
   vec3 center = uintBitsToFloat(t0.xyz);
   vec4 cam = u_view * vec4(center, 1.0);
   vec4 clip = u_proj * cam;
   float lim = 1.2 * clip.w;
-  v_color = vec4(float(t0.w & 255u), float((t0.w >> 8) & 255u), float((t0.w >> 16) & 255u), float(t0.w >> 24)) / 255.0;
+  vec3 rgb = vec3(float(t0.w & 255u), float((t0.w >> 8) & 255u), float((t0.w >> 16) & 255u)) / 255.0;
+  vec3 dir = center - u_campos;
+  if (u_tps == 6u && dot(dir, dir) > 1e-16) {
+    // SH1 on the world-space view direction, as in gsplat: dirs = means - camera.
+    vec3 n = normalize(dir);
+    vec3 k1 = uintBitsToFloat(texelFetch(u_tex, texel(b + 3u), 0).xyz);
+    vec3 k2 = uintBitsToFloat(texelFetch(u_tex, texel(b + 4u), 0).xyz);
+    vec3 k3 = uintBitsToFloat(texelFetch(u_tex, texel(b + 5u), 0).xyz);
+    rgb = clamp(rgb + 0.4886025119029199 * (-n.y * k1 + n.z * k2 - n.x * k3), 0.0, 1.0);
+  }
+  v_color = vec4(rgb, float(t0.w >> 24) / 255.0);
   if (cam.z < 0.05 || abs(clip.x) > lim || abs(clip.y) > lim || (u_mode == 1 && v_color.a < u_minAlpha)) {
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return;
   }
@@ -85,7 +96,7 @@ gl.linkProgram(prog);
 if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
 gl.useProgram(prog);
 const U = {};
-for (const n of ["u_tex", "u_view", "u_proj", "u_focal", "u_viewport", "u_scale", "u_pointSize", "u_minAlpha", "u_mode"])
+for (const n of ["u_tex", "u_view", "u_proj", "u_focal", "u_viewport", "u_scale", "u_pointSize", "u_minAlpha", "u_mode", "u_tps", "u_campos"])
   U[n] = gl.getUniformLocation(prog, n);
 
 // ---- geometry: one quad (or one point) per splat, splat id from a sorted instance buffer ----
@@ -105,7 +116,7 @@ gl.vertexAttribIPointer(aIndex, 1, gl.UNSIGNED_INT, 0, 0);
 gl.vertexAttribDivisor(aIndex, 1);
 const tex = gl.createTexture();
 
-const scene = { count: 0, visible: 0, positions: null, meta: null };
+const scene = { count: 0, visible: 0, positions: null, meta: null, tps: 3 };
 const worker = new Worker("sort-worker.js");
 worker.onerror = (e) => { console.error("sort worker:", e.message); $("stats").textContent = "排序线程出错: " + e.message; };
 let sortPending = false, sortDirty = true, sortId = 0, sortStart = 0, sortMs = 0;
@@ -127,21 +138,23 @@ function upload(buffer) {
   uploadSplats(new Float32Array(buffer.slice(off, off + meta.count * meta.stride_floats * 4)), meta);
 }
 
-// f: meta.count rows of meta.stride_floats floats, layout as in server.py pack_splats.
+// f: meta.count rows of meta.stride_floats floats (10, or 19 with SH1), layout as in server.py pack_splats.
 function uploadSplats(f, meta) {
-  const n = meta.count, stride = meta.stride_floats;
+  const n = meta.count, stride = meta.stride_floats, tps = stride >= 19 ? 6 : 3;
   const u = new Uint32Array(f.buffer, f.byteOffset, f.length);
-  const rows = Math.ceil((n * 3) / TEX_W);
-  const capacity = Math.floor((gl.getParameter(gl.MAX_TEXTURE_SIZE) * TEX_W) / 3);
+  const rows = Math.ceil((n * tps) / TEX_W);
+  const capacity = Math.floor((gl.getParameter(gl.MAX_TEXTURE_SIZE) * TEX_W) / tps);
   if (rows > gl.getParameter(gl.MAX_TEXTURE_SIZE))
     throw new Error(`高斯数 ${n.toLocaleString()} 超过本机 GPU 纹理上限 ${capacity.toLocaleString()}, 请把"最多高斯"设为不超过该值`);
   const texData = new Uint32Array(rows * TEX_W * 4);
   const positions = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) {
-    const s = i * stride, t = i * 12;
+    const s = i * stride, t = i * tps * 4;
     texData[t] = u[s]; texData[t + 1] = u[s + 1]; texData[t + 2] = u[s + 2]; texData[t + 3] = u[s + 9];
     texData[t + 4] = u[s + 3]; texData[t + 5] = u[s + 4]; texData[t + 6] = u[s + 5]; texData[t + 7] = u[s + 6];
     texData[t + 8] = u[s + 7]; texData[t + 9] = u[s + 8];
+    if (tps === 6) // texels 3..5: SH1 k1, k2, k3 (rgb each)
+      for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) texData[t + 12 + 4 * k + c] = u[s + 10 + 3 * k + c];
     positions[3 * i] = f[s]; positions[3 * i + 1] = f[s + 1]; positions[3 * i + 2] = f[s + 2];
   }
   while (gl.getError() !== gl.NO_ERROR); // clear stale errors so the check below is about this upload
@@ -164,7 +177,7 @@ function uploadSplats(f, meta) {
   }
   worker.postMessage({ positions: positions.slice() });
   sortId++; // drop a sort result of the previous scene that may still be in flight
-  Object.assign(scene, { count: n, visible: 0, positions, meta });
+  Object.assign(scene, { count: n, visible: 0, positions, meta, tps });
   resetView();
 }
 
@@ -358,7 +371,9 @@ async function readPlyHeader(file) {
   if (!elements.length || elements[0][0] !== "vertex") throw new Error("PLY 的第一个 element 必须是 vertex");
   const missing = REQUIRED.filter((n) => !(n in props));
   if (missing.length) throw new Error("不是 3DGS PLY, 缺少属性: " + missing.join(", "));
-  return { count: elements[0][1], props, stride, offset: text.indexOf("\n", end) + 1 };
+  const nRest = Object.keys(props).filter((n) => n.startsWith("f_rest_")).length;
+  if (nRest % 3) throw new Error("f_rest 属性数不是 3 的倍数: " + nRest);
+  return { count: elements[0][1], props, stride, K: nRest / 3, offset: text.indexOf("\n", end) + 1 };
 }
 
 // Calls fn(dataView, rowByteOffset, rowIndex) for every vertex, reading the file in ~64 MB slices.
@@ -407,8 +422,15 @@ async function readLocalPly(file, maxCount, sample, minOpacity) {
   }
   const selected = new Uint8Array(h.count);
   for (const i of keep) selected[i] = 1;
-  // pass 2: position, covariance R S S^T R^T and packed rgba of the kept splats
-  const out = new Float32Array(keep.length * 10), u = new Uint32Array(out.buffer);
+  // SH1 getters in output order [k1 rgb, k2 rgb, k3 rgb]; PLY f_rest is channel-major f_rest_{c*K+k}
+  const S = h.K >= 3 ? 19 : 10, sh1 = [];
+  if (S === 19)
+    for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) {
+      const { type, off } = h.props[`f_rest_${c * h.K + k}`], getter = DataView.prototype["get" + type];
+      sh1.push((dv, b) => getter.call(dv, b + off, true));
+    }
+  // pass 2: position, covariance R S S^T R^T, packed rgba and SH1 of the kept splats
+  const out = new Float32Array(keep.length * S), u = new Uint32Array(out.buffer);
   let n = 0;
   await scanRows(file, h, (dv, b, i) => {
     if (!selected[i]) return;
@@ -424,10 +446,11 @@ async function readLocalPly(file, maxCount, sample, minOpacity) {
     const c = (r, q) => M[3 * r] * M[3 * q] + M[3 * r + 1] * M[3 * q + 1] + M[3 * r + 2] * M[3 * q + 2];
     const row = [g.x(dv, b), g.y(dv, b), g.z(dv, b), c(0, 0), c(0, 1), c(0, 2), c(1, 1), c(1, 2), c(2, 2)];
     if (!row.every(Number.isFinite)) return;
-    out.set(row, n * 10);
+    out.set(row, n * S);
     const ch = (v) => Math.round(Math.min(1, Math.max(0, v)) * 255);
-    u[n * 10 + 9] = (ch(0.5 + SH_C0 * g.f_dc_0(dv, b)) | (ch(0.5 + SH_C0 * g.f_dc_1(dv, b)) << 8) |
+    u[n * S + 9] = (ch(0.5 + SH_C0 * g.f_dc_0(dv, b)) | (ch(0.5 + SH_C0 * g.f_dc_1(dv, b)) << 8) |
       (ch(0.5 + SH_C0 * g.f_dc_2(dv, b)) << 16) | (ch(opacity[i]) << 24)) >>> 0;
+    for (let j = 0; j < sh1.length; j++) out[n * S + 10 + j] = sh1[j](dv, b);
     n++;
   });
   if (!n) throw new Error("过滤后没有剩下高斯");
@@ -435,10 +458,10 @@ async function readLocalPly(file, maxCount, sample, minOpacity) {
   const step = Math.max(1, Math.floor(n / 200000)), center = [];
   for (let a = 0; a < 3; a++) {
     const v = new Float32Array(Math.ceil(n / step));
-    for (let i = 0, j = 0; i < n; i += step) v[j++] = out[i * 10 + a];
+    for (let i = 0, j = 0; i < n; i += step) v[j++] = out[i * S + a];
     center.push(v.sort()[v.length >> 1]);
   }
-  return { data: out.subarray(0, n * 10), meta: { count: n, total: h.count, stride_floats: 10, center } };
+  return { data: out.subarray(0, n * S), meta: { count: n, total: h.count, stride_floats: S, center } };
 }
 
 async function loadLocal(file) {
@@ -493,6 +516,8 @@ function frame(now) {
     gl.uniform1f(U.u_pointSize, parseFloat($("pointSize").value) * dpr);
     gl.uniform1f(U.u_minAlpha, parseFloat($("ellipseAlpha").value));
     gl.uniform1i(U.u_mode, mode);
+    gl.uniform1ui(U.u_tps, scene.tps);
+    gl.uniform3f(U.u_campos, cam.pos[0], cam.pos[1], cam.pos[2]);
     gl.uniform1i(U.u_tex, 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
