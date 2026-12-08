@@ -302,11 +302,25 @@ $("filter").addEventListener("input", renderList);
 $("latestOnly").addEventListener("change", renderList);
 $("files").addEventListener("change", () => { $("picked").textContent = $("files").value; });
 $("files").addEventListener("dblclick", () => $("load").click());
-fetch("/api/list").then((r) => {
-  if (!r.ok) throw new Error(`/api/list 返回 ${r.status} (不是 server.py 提供的页面?), 可以用"本地文件"加载`);
-  return r.json();
-}).then((d) => {
-  allFiles = d.files; renderList();
+// The list is fetched here and on the refresh button only, so models trained
+// after the page was opened stay invisible until the list is reloaded.
+async function loadList(announce) {
+  try {
+    const r = await fetch("/api/list");
+    if (!r.ok) throw new Error(`/api/list 返回 ${r.status} (不是 server.py 提供的页面?), 可以用"本地文件"加载`);
+    const d = await r.json();
+    allFiles = d.files;
+    renderList(); // keeps the filter text and re-selects the previous model if it still exists
+    if (announce) $("stats").textContent = `列表已刷新，共 ${allFiles.length} 个模型`;
+    return true;
+  } catch (e) {
+    $("stats").textContent = "列表加载失败: " + e;
+    return false;
+  }
+}
+$("refreshList").onclick = () => loadList(true);
+loadList(false).then((ok) => {
+  if (!ok) return;
   // Optional deep link: ?path=/abs/file.ply&mode=0|1|2&max=N&min_opacity=a loads immediately (max empty/0 = all).
   const url = new URLSearchParams(location.search);
   if (url.get("mode")) document.querySelector(`input[name=mode][value="${url.get("mode")}"]`).checked = true;
@@ -318,7 +332,7 @@ fetch("/api/list").then((r) => {
     $("files").appendChild(o); $("files").value = o.value;
     $("load").click();
   }
-}).catch((e) => { $("stats").textContent = "列表加载失败: " + e; });
+});
 
 $("load").onclick = async () => {
   const path = $("files").value;

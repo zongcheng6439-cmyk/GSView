@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 *.ply
 .DS_Store
+*.bak_*
