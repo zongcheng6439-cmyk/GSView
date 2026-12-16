@@ -120,7 +120,8 @@ def describe(path: Path, root: Path) -> dict:
     return {"group": group, "name": path.name, "step": step}
 
 
-def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, seed: int = 0) -> bytes:
+def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, seed: int = 0,
+                *, float_color: bool = False, capacity=None) -> bytes:
     """Return b'GSV1' + u32 header_len + JSON header + float32 data.
 
     max_count <= 0 keeps every splat that passes min_opacity.
@@ -128,9 +129,19 @@ def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, 
     c00 c01 c02 c11 c12 c22 (6 f32), rgba (4 u8, packed as one u32), then for
     PLYs with SH degree >= 1 the SH1 coefficients ordered [k1 rgb, k2 rgb, k3 rgb]
     (9 f32; PLY f_rest is channel-major, f_rest_{c*K+k}). stride_floats is 10 or 19.
+    With color=float, SH1 replaces packed rgba with four floats (alpha, unclipped
+    base r,g,b), stride 22. SH0 and clients without the option stay unchanged.
     """
+    n_rest = sum(1 for n in v.dtype.names if n.startswith("f_rest_"))
+    if n_rest % 3:
+        raise ValueError(f"f_rest count must be a multiple of 3, got {n_rest}")
+    K = n_rest // 3
     opacity = 1.0 / (1.0 + np.exp(-np.asarray(v["opacity"], np.float32)))
     keep = np.flatnonzero(opacity >= min_opacity)
+    if capacity is not None:
+        limit = capacity[int(K >= 3)]
+        if (min(len(keep), max_count) if max_count else len(keep)) > limit:
+            raise ValueError(f"超过本机 GPU 纹理上限 {limit:,}，请减小最多高斯")
     if 0 < max_count < len(keep):
         if sample == "random":
             keep = np.sort(np.random.default_rng(seed).choice(keep, max_count, replace=False))
@@ -138,7 +149,7 @@ def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, 
             scale_max = np.max(np.stack([np.asarray(v[f"scale_{i}"], np.float32)[keep] for i in range(3)]), 0)
             score = opacity[keep] * np.exp(scale_max)
             keep = np.sort(keep[np.argpartition(-score, max_count - 1)[:max_count]])
-    sub = v[keep]
+    sub = v if len(keep) == len(v) else v[keep]
     pos = np.stack([sub["x"], sub["y"], sub["z"]], 1).astype(np.float32)
     s = np.exp(np.stack([sub[f"scale_{i}"] for i in range(3)], 1).astype(np.float32))
     q = np.stack([sub[f"rot_{i}"] for i in range(4)], 1).astype(np.float32)
@@ -152,31 +163,36 @@ def pack_splats(v: np.ndarray, max_count: int, sample: str, min_opacity: float, 
     M = R * s[:, None, :]
     cov = M @ M.transpose(0, 2, 1)
     cov6 = cov[:, [0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2]].astype(np.float32)
-    rgb = np.clip(0.5 + SH_C0 * np.stack([sub["f_dc_0"], sub["f_dc_1"], sub["f_dc_2"]], 1), 0, 1)
-    rgba = np.concatenate([rgb, opacity[keep, None]], 1)
-    rgba = (rgba * 255 + 0.5).astype(np.uint8)
-    n_rest = sum(1 for n in v.dtype.names if n.startswith("f_rest_"))
-    if n_rest % 3:
-        raise ValueError(f"f_rest count must be a multiple of 3, got {n_rest}")
-    K = n_rest // 3
+    del R, M, cov, w, x, y, z, q, s
     finite = np.isfinite(pos).all(1) & np.isfinite(cov6).all(1)
-    pos, cov6, rgba, sub = pos[finite], cov6[finite], rgba[finite], sub[finite]
+    if not finite.all():
+        pos, cov6, keep, sub = pos[finite], cov6[finite], keep[finite], sub[finite]
     if len(pos) == 0:
         raise ValueError("no splats left after filtering")
-    stride = 19 if K >= 3 else 10
+    stride = (22 if float_color else 19) if K >= 3 else 10
     data = np.empty((len(pos), stride), np.float32)
     data[:, :3], data[:, 3:9] = pos, cov6
-    data[:, 9] = rgba.view(np.uint32).reshape(-1).view(np.float32)
-    if stride == 19:
-        data[:, 10:] = np.stack(
-            [np.asarray(sub[f"f_rest_{c * K + k}"], np.float32) for k in range(3) for c in range(3)], 1)
+    if stride == 22:
+        data[:, 9] = opacity[keep]
+        for c in range(3):
+            data[:, 10 + c] = 0.5 + SH_C0 * sub[f"f_dc_{c}"]
+    else:
+        rgba = data.view(np.uint8)[:, 36:40]
+        for c in range(3):
+            rgba[:, c] = np.clip(0.5 + SH_C0 * sub[f"f_dc_{c}"], 0, 1) * 255 + 0.5
+        rgba[:, 3] = opacity[keep] * 255 + 0.5
+    if K >= 3:
+        for k in range(3):
+            for c in range(3):
+                data[:, stride - 9 + 3 * k + c] = sub[f"f_rest_{c * K + k}"]
     lo, hi = np.percentile(pos, 1, 0), np.percentile(pos, 99, 0)
     header = json.dumps({
         "count": int(len(pos)), "total": int(len(v)), "stride_floats": stride,
         "bbox_min": lo.tolist(), "bbox_max": hi.tolist(),
         "center": np.median(pos, 0).tolist(), "sample": sample, "min_opacity": min_opacity,
     }).encode()
-    return b"GSV1" + struct.pack("<I", len(header)) + header + data.tobytes()
+    header += b" " * (-len(header) % 4)
+    return b"".join((b"GSV1", struct.pack("<I", len(header)), header, memoryview(data)))
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -234,7 +250,13 @@ class Handler(SimpleHTTPRequestHandler):
                 if max_count < 0 or not (0 <= min_opacity < 1) or sample not in ("importance", "random"):
                     raise ValueError("max >= 0 (0 = all), min_opacity in [0, 1), sample in {importance, random}")
                 t0 = time.time()
-                body = cached_pack(str(path), path.stat().st_mtime, max_count, sample, min_opacity)
+                capacity = None
+                if "capacity" in q:
+                    capacity = tuple(map(int, q["capacity"][0].split(",")))
+                    if len(capacity) != 2 or min(capacity) <= 0:
+                        raise ValueError("invalid texture capacity")
+                body = pack_splats(read_gaussian_ply(path), max_count, sample, min_opacity,
+                                   float_color=q.get("color") == ["float"], capacity=capacity)
                 self.log_message("packed %s in %.1fs (%.0f MB)", path.name, time.time() - t0, len(body) / 1e6)
             except ValueError as e:
                 return self._error(HTTPStatus.BAD_REQUEST, str(e))
@@ -242,12 +264,6 @@ class Handler(SimpleHTTPRequestHandler):
         if url.path.startswith("/api/"):
             return self._error(HTTPStatus.NOT_FOUND, "unknown endpoint")
         return super().do_GET()
-
-
-@lru_cache(maxsize=2)
-def cached_pack(path: str, mtime: float, max_count: int, sample: str, min_opacity: float) -> bytes:
-    del mtime  # part of the cache key only
-    return pack_splats(read_gaussian_ply(Path(path)), max_count, sample, min_opacity)
 
 
 def main() -> None:
