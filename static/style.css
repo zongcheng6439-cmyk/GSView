@@ -23,4 +23,5 @@ input[type=file] { width: 100%; font-size: 11px; color: #aaa; }
 button { background: #2d5b9a; color: #fff; border: 0; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
 button:disabled { background: #555; }
 #stats { white-space: pre; font-family: Menlo, monospace; font-size: 11px; }
+#loadStatus { min-height: 1.4em; font-size: 11px; color: #9fc4ff; overflow-wrap: anywhere; }
 .help { color: #999; font-size: 12px; }

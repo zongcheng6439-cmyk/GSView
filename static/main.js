@@ -117,8 +117,22 @@ gl.vertexAttribDivisor(aIndex, 1);
 const tex = gl.createTexture();
 
 const scene = { count: 0, visible: 0, positions: null, meta: null, tps: 3 };
+let loadId = 0, activeLoadController = null;
+function beginLoad(message) {
+  activeLoadController?.abort();
+  const controller = new AbortController();
+  activeLoadController = controller;
+  const id = ++loadId;
+  $("loadStatus").textContent = message;
+  return { id, controller };
+}
+function isCurrentLoad(id) { return id === loadId; }
+function finishLoad(id) {
+  if (!isCurrentLoad(id)) return;
+  activeLoadController = null;
+}
 const worker = new Worker("sort-worker.js");
-worker.onerror = (e) => { console.error("sort worker:", e.message); $("stats").textContent = "排序线程出错: " + e.message; };
+worker.onerror = (e) => { console.error("sort worker:", e.message); $("loadStatus").textContent = "排序线程出错: " + e.message; };
 let sortPending = false, sortDirty = true, sortId = 0, sortStart = 0, sortMs = 0;
 worker.onmessage = (e) => {
   sortPending = false;
@@ -311,10 +325,10 @@ async function loadList(announce) {
     const d = await r.json();
     allFiles = d.files;
     renderList(); // keeps the filter text and re-selects the previous model if it still exists
-    if (announce) $("stats").textContent = `列表已刷新，共 ${allFiles.length} 个模型`;
+    if (announce) $("loadStatus").textContent = `列表已刷新，共 ${allFiles.length} 个模型`;
     return true;
   } catch (e) {
-    $("stats").textContent = "列表加载失败: " + e;
+    if (!activeLoadController) $("loadStatus").textContent = "列表加载失败: " + e;
     return false;
   }
 }
@@ -336,19 +350,23 @@ loadList(false).then((ok) => {
 
 $("load").onclick = async () => {
   const path = $("files").value;
-  if (!path) { $("stats").textContent = "先在列表里选一个 PLY"; return; }
+  if (!path) { $("loadStatus").textContent = "先在列表里选一个 PLY"; return; }
   const q = new URLSearchParams({ path, max: $("max").value, sample: $("sample").value, min_opacity: $("minOpacity").value });
-  $("load").disabled = true;
-  $("stats").textContent = "服务器处理中...";
+  const { id, controller } = beginLoad(`正在读取服务器文件 ${path} ...`);
   try {
-    const r = await fetch("/api/splat?" + q);
+    const r = await fetch("/api/splat?" + q, { signal: controller.signal });
     if (!r.ok) throw new Error((await r.json()).error || r.statusText);
-    $("stats").textContent = "上传到 GPU...";
-    upload(await r.arrayBuffer());
+    if (!isCurrentLoad(id)) return;
+    $("loadStatus").textContent = "文件已读入，正在上传到 GPU...";
+    const buffer = await r.arrayBuffer();
+    if (!isCurrentLoad(id)) return;
+    upload(buffer);
+    $("loadStatus").textContent = `加载完成：${path}`;
   } catch (e) {
-    $("stats").textContent = "加载失败: " + (e instanceof RangeError ? `浏览器内存不足 (${e.message}), 请减小"最多高斯"` : e.message);
+    if (isCurrentLoad(id) && e.name !== "AbortError")
+      $("loadStatus").textContent = "加载失败: " + (e instanceof RangeError ? `浏览器内存不足 (${e.message}), 请减小"最多高斯"` : e.message);
   } finally {
-    $("load").disabled = false;
+    finishLoad(id);
   }
 };
 
@@ -391,17 +409,24 @@ async function readPlyHeader(file) {
 }
 
 // Calls fn(dataView, rowByteOffset, rowIndex) for every vertex, reading the file in ~64 MB slices.
-async function scanRows(file, h, fn) {
-  const rowsPerChunk = Math.max(1, Math.floor((64 << 20) / h.stride));
+async function scanRows(file, h, fn, signal) {
+  const rowsPerChunk = Math.max(1, Math.floor((4 << 20) / h.stride));
+  const yieldEvery = 16384;
   for (let i0 = 0; i0 < h.count; i0 += rowsPerChunk) {
+    if (signal?.aborted) throw new DOMException("加载已被新选择替代", "AbortError");
     const n = Math.min(rowsPerChunk, h.count - i0), start = h.offset + i0 * h.stride;
     const dv = new DataView(await file.slice(start, start + n * h.stride).arrayBuffer());
     if (dv.byteLength < n * h.stride) throw new Error("PLY 文件不完整");
-    for (let r = 0; r < n; r++) fn(dv, r * h.stride, i0 + r);
+    for (let r0 = 0; r0 < n; r0 += yieldEvery) {
+      if (signal?.aborted) throw new DOMException("加载已被新选择替代", "AbortError");
+      const r1 = Math.min(n, r0 + yieldEvery);
+      for (let r = r0; r < r1; r++) fn(dv, r * h.stride, i0 + r);
+      if (r1 < n) await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 }
 
-async function readLocalPly(file, maxCount, sample, minOpacity) {
+async function readLocalPly(file, maxCount, sample, minOpacity, signal) {
   const h = await readPlyHeader(file);
   const g = {};
   for (const name of REQUIRED) {
@@ -414,7 +439,7 @@ async function readLocalPly(file, maxCount, sample, minOpacity) {
     const o = 1 / (1 + Math.exp(-g.opacity(dv, b)));
     opacity[i] = o;
     if (score) score[i] = o * Math.exp(Math.max(g.scale_0(dv, b), g.scale_1(dv, b), g.scale_2(dv, b)));
-  });
+  }, signal);
   let keep = new Uint32Array(h.count), k = 0;
   for (let i = 0; i < h.count; i++) if (opacity[i] >= minOpacity) keep[k++] = i;
   keep = keep.subarray(0, k);
@@ -466,7 +491,7 @@ async function readLocalPly(file, maxCount, sample, minOpacity) {
       (ch(0.5 + SH_C0 * g.f_dc_2(dv, b)) << 16) | (ch(opacity[i]) << 24)) >>> 0;
     for (let j = 0; j < sh1.length; j++) out[n * S + 10 + j] = sh1[j](dv, b);
     n++;
-  });
+  }, signal);
   if (!n) throw new Error("过滤后没有剩下高斯");
   // view center = per-axis median of (at most ~200k) kept positions, like server.py
   const step = Math.max(1, Math.floor(n / 200000)), center = [];
@@ -480,19 +505,22 @@ async function readLocalPly(file, maxCount, sample, minOpacity) {
 
 async function loadLocal(file) {
   if (!file) return;
-  $("load").disabled = true;
-  $("stats").textContent = `读取本地文件 ${file.name} ...`;
+  const { id, controller } = beginLoad(`正在读取本地文件 ${file.name} ...`);
   try {
     const max = Math.max(0, +$("max").value || 0); // 0 = no limit
     const minOpacity = Math.min(0.99, Math.max(0, +$("minOpacity").value || 0));
-    const { data, meta } = await readLocalPly(file, max, $("sample").value, minOpacity);
-    $("stats").textContent = "上传到 GPU...";
+    const { data, meta } = await readLocalPly(file, max, $("sample").value, minOpacity, controller.signal);
+    if (!isCurrentLoad(id)) return;
+    $("loadStatus").textContent = "文件已解析，正在上传到 GPU...";
     uploadSplats(data, meta);
+    if (!isCurrentLoad(id)) return;
     $("picked").textContent = "本地文件: " + file.name;
+    $("loadStatus").textContent = `加载完成：${file.name}`;
   } catch (e) {
-    $("stats").textContent = "加载失败: " + (e instanceof RangeError ? `浏览器内存不足 (${e.message}), 请减小"最多高斯"` : e.message);
+    if (isCurrentLoad(id) && e.name !== "AbortError")
+      $("loadStatus").textContent = "加载失败: " + (e instanceof RangeError ? `浏览器内存不足 (${e.message}), 请减小"最多高斯"` : e.message);
   } finally {
-    $("load").disabled = false;
+    finishLoad(id);
   }
 }
 $("localFile").addEventListener("change", (e) => { loadLocal(e.target.files[0]); e.target.value = ""; e.target.blur(); });
@@ -545,7 +573,7 @@ function frame(now) {
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, scene.visible);
     }
     const p = cam.pos.map((x) => x.toFixed(2)).join(", ");
-    $("stats").textContent =
+  $("stats").textContent =
       `高斯 ${scene.count.toLocaleString()} / 原始 ${scene.meta.total.toLocaleString()}\n` +
       `可见 ${scene.visible.toLocaleString()}  排序 ${sortMs.toFixed(0)} ms\n` +
       `FPS ${fps.toFixed(0)}  位置 (${p})\n` +

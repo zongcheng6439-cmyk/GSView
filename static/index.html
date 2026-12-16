@@ -30,6 +30,7 @@
       </div>
       <label>本地文件 <input id="localFile" type="file" accept=".ply"></label>
       <div class="help">选本机的 3DGS PLY, 或直接把 .ply 拖进窗口; 同样按上面的最多高斯/采样/最小不透明度过滤</div>
+      <div id="loadStatus" role="status" aria-live="polite">未加载</div>
     </section>
     <section>
       <div class="modes">
@@ -45,7 +46,7 @@
       <label>世界上方向 <select id="up"><option value="z">+Z</option><option value="-y">-Y (COLMAP)</option><option value="y">+Y</option></select></label>
       <button id="reset">重置视角</button>
     </section>
-    <section id="stats">未加载</section>
+    <section id="stats">等待加载模型</section>
     <section class="help">
       W/S 前后 · A/D 左右 · Q/E 下/上 · Shift 加速<br>
       J/L 左右转 · I/K 抬头/低头 · 鼠标拖动也可转向<br>
